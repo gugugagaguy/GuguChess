@@ -3,7 +3,7 @@
 A UCI chess engine written in Rust. Pure hand-crafted evaluation (HCE) with a
 modern alpha-beta search and Lazy SMP multi-threading.
 
-Author: **Janardan Bora**
+Author: **Janardan Bora** (VibeCoded)
 
 ## Build
 
