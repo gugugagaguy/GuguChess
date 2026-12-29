@@ -8,6 +8,10 @@ description = "Kestrel UCI chess engine"
 name = "kestrel"
 path = "src/main.rs"
 
+[dependencies]
+shakmaty = "0.31"
+shakmaty-syzygy = "0.29"
+
 [profile.release]
 opt-level = 3
 lto = true

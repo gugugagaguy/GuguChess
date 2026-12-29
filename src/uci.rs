@@ -73,6 +73,28 @@ impl Uci {
                     println!("Fen: {}", self.pos.to_fen());
                     println!("Hash: {:016x}", self.pos.hash);
                 }
+                "evalb" => {
+                    for (name, mg, eg) in crate::eval::eval_breakdown(&self.pos) {
+                        println!("{:16} mg={:6} eg={:6}", name, mg, eg);
+                    }
+                    println!("evaluate() = {}", crate::eval::evaluate(&self.pos));
+                }
+                "evbench" => {
+                    let n: u64 = 200_000;
+                    let t0 = std::time::Instant::now();
+                    let mut acc: i64 = 0;
+                    for _ in 0..n {
+                        acc += crate::eval::evaluate(&self.pos) as i64;
+                    }
+                    let el = t0.elapsed().as_secs_f64();
+                    println!(
+                        "evbench {} evals in {:.3}s -> {:.0} evals/s (checksum {})",
+                        n,
+                        el,
+                        n as f64 / el,
+                        acc
+                    );
+                }
                 "perft" => {
                     let d: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(5);
                     let start = std::time::Instant::now();

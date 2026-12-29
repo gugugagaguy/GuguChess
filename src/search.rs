@@ -11,8 +11,11 @@ use std::time::Instant;
 
 pub const MAX_PLY: usize = 128;
 
+const CONTEMPT: i32 = 15;
+const USE_QS_CHECKS: bool = false;
 const USE_PROBCUT: bool = false;
 const USE_RAZOR: bool = true;
+const USE_FAST_TM: bool = false;
 
 #[derive(Clone, Default)]
 pub struct Limits {
@@ -31,10 +34,13 @@ const MOVE_OVERHEAD_MS: u64 = 30;
 
 pub struct Search {
     pub tt: Arc<TransTable>,
-    killers: Vec<[Move; 2]>,
+    killers: Vec<[Move; 3]>,
     history: Box<[[[i32; 64]; 64]; 2]>,
+    cap_hist: Box<[[[[i32; 6]; 64]; 6]; 2]>,
+    corr: Box<[i32; 65536]>,
     counter: Vec<[Move; 64]>, // indexed by piece type (6) x destination (64)
     pub nodes: u64,
+    pub pc_tries: u64,
     pub seldepth: usize,
     pub stop: Arc<AtomicBool>,
     pub aborted: bool,
@@ -70,15 +76,18 @@ impl Search {
         let mut lmr = [[0i32; 64]; 64];
         for d in 1..64 {
             for m in 1..64 {
-                lmr[d][m] = (0.75 + (d as f64).ln() * (m as f64).ln() / 2.25) as i32;
+                lmr[d][m] = (0.75 + (d as f64).ln() * (m as f64).ln() / 1.85) as i32;
             }
         }
         Search {
             tt,
-            killers: vec![[NULL_MOVE; 2]; MAX_PLY + 2],
+            killers: vec![[NULL_MOVE; 3]; MAX_PLY + 2],
             history: Box::new([[[0; 64]; 64]; 2]),
+            cap_hist: Box::new([[[[0; 6]; 64]; 6]; 2]),
+            corr: Box::new([0; 65536]),
             counter: vec![[NULL_MOVE; 64]; 6],
             nodes: 0,
+            pc_tries: 0,
             seldepth: 0,
             stop,
             aborted: false,
@@ -96,9 +105,9 @@ impl Search {
             blitz_move_time: 0,
             rapid_move_time: 0,
             tc_class: None,
-            use_qsee: false,
-            use_se: false,
-            use_hlmr: false,
+            use_qsee: true,
+            use_se: true,
+            use_hlmr: true,
         }
     }
 
@@ -106,7 +115,7 @@ impl Search {
         self.tt.clear();
         *self.history = [[[0; 64]; 64]; 2];
         self.counter = vec![[NULL_MOVE; 64]; 6];
-        self.killers = vec![[NULL_MOVE; 2]; MAX_PLY + 2];
+        self.killers = vec![[NULL_MOVE; 3]; MAX_PLY + 2];
         self.tc_class = None;
     }
 
@@ -132,7 +141,7 @@ impl Search {
         false
     }
 
-    fn compute_deadlines(&mut self, stm: Color, limits: &Limits) {
+    fn compute_deadlines(&mut self, stm: Color, limits: &Limits, opening: bool) {
         self.soft = None;
         self.hard = None;
         self.node_limit = limits.nodes;
@@ -151,15 +160,36 @@ impl Search {
             Color::Black => (limits.btime, limits.binc),
         };
         if let Some(t) = t {
-            // Conservative time management: spend ~6% of remaining clock per move,
-            // hard cap ~15% to avoid time forfeits. Reserve time for endgame.
-            let frac = if t < 60_000 { 8 } else { 6 };
-            let hard_frac = if t < 60_000 { 15 } else { 12 };
-            let base = (t * frac / 100).max(30).saturating_sub(MOVE_OVERHEAD_MS).max(1);
-            let soft = base.max(1);
-            let hard = (t * hard_frac / 100).max(base * 2).max(1);
-            let hard_cap = t * 3 / 10 + inc;
-            let hard = hard.min(hard_cap);
+            let (soft, hard) = if USE_FAST_TM {
+                // Fast-TM (Lichess bot): t/80 + inc/2, opening discount, bullet cap.
+                let mtg = 80u64;
+                let mut base = (t / mtg + inc / 2).max(15);
+                if opening {
+                    base = (base / 2).max(15);
+                }
+                // Bullet = 1+0/1+1/2+1 style: small increment (<=1s) and short clock.
+                // (Blitz 3+2/5+3 with inc 2-3s must NOT be capped to bullet speed.)
+                let bullet = inc >= 500 && inc <= 1000 && t < 120_000;
+                if bullet {
+                    // Bullet: scale with remaining clock — up to 700ms, floor 60ms.
+                    base = (t / 30).clamp(60, 700);
+                }
+                let mut hard = (base * 3 / 2).min(t / 10 + inc / 2).max(1);
+                if bullet {
+                    hard = hard.min(900);
+                }
+                (base.max(1), hard)
+            } else {
+                // Baseline TM (same as KS2): 8% soft / 15% hard below 60s clock.
+                let frac = if t < 60_000 { 8 } else { 6 };
+                let hard_frac = if t < 60_000 { 15 } else { 12 };
+                let base = (t * frac / 100).max(30).saturating_sub(MOVE_OVERHEAD_MS).max(1);
+                let soft = base.max(1);
+                let hard = (t * hard_frac / 100).max(base * 2).max(1);
+                let hard_cap = t * 3 / 10 + inc;
+                let hard = hard.min(hard_cap);
+                (soft, hard)
+            };
             self.soft = Some(
                 now + std::time::Duration::from_millis(soft.saturating_sub(MOVE_OVERHEAD_MS).max(1)),
             );
@@ -181,10 +211,10 @@ impl Search {
         self.path.clear();
         self.path.extend_from_slice(game_history);
         for k in self.killers.iter_mut() {
-            *k = [NULL_MOVE; 2];
+            *k = [NULL_MOVE; 3];
         }
         self.tt.new_search();
-        self.compute_deadlines(pos.stm, limits);
+        self.compute_deadlines(pos.stm, limits, game_history.len() < 16);
 
         let root_moves = movegen::generate_legal(pos);
         if root_moves.len == 0 {
@@ -295,7 +325,8 @@ impl Search {
     }
 
     fn aspiration(&mut self, pos: &Position, depth: i32, prev: i32) -> i32 {
-        let mut delta = 22i32;
+        // Tighter initial window (12 cp) doubling on each fail.
+        let mut delta = 12i32;
         let mut alpha = -INF;
         let mut beta = INF;
         if depth >= 4 && prev.abs() < MATE_BOUND {
@@ -310,10 +341,10 @@ impl Search {
             }
             if score <= alpha {
                 alpha = (score - delta).max(-INF);
-                delta += delta / 2 + 1;
+                delta = (delta * 2).min(2000);
             } else if score >= beta {
                 beta = (score + delta).min(INF);
-                delta += delta / 2 + 1;
+                delta = (delta * 2).min(2000);
             } else {
                 return score;
             }
@@ -361,16 +392,18 @@ impl Search {
             if alpha >= beta {
                 return alpha;
             }
-            // draws
+            // draws (with small contempt: avoid drawing when the root side is better)
+            let draw_score = if ply % 2 == 0 { -CONTEMPT } else { CONTEMPT };
             if pos.halfmove >= 100 || self.is_repetition(pos.hash) {
-                return 0;
+                return draw_score;
             }
             if insufficient_material(pos) {
-                return 0;
+                return draw_score;
             }
         }
 
-        // TT probe
+        // TT probe (with prefetch)
+        self.tt.prefetch(pos.hash);
         let mut tt_move = NULL_MOVE;
         let mut tt_probe = None;
         if excluded_here.is_null() {
@@ -407,7 +440,12 @@ impl Search {
             return self.qsearch(pos, alpha, beta, ply);
         }
 
-        let eval = if in_check { -INF } else { evaluate(pos) };
+        let eval = if in_check {
+            -INF
+        } else {
+            let idx = (pos.hash as usize) & 0xffff;
+            evaluate(pos) + self.corr[idx] / 16
+        };
         self.evaluations[ply] = eval;
         let improving = if in_check {
             true
@@ -419,7 +457,7 @@ impl Search {
 
         if !pv && !in_check {
             // razoring: if even the tactical continuation cannot reach alpha
-            if USE_RAZOR && depth <= 4 && eval + 300 * depth < alpha {
+            if USE_RAZOR && depth <= 4 && eval + 250 * depth < alpha {
                 let q = self.qsearch(pos, alpha, beta, ply);
                 if q < alpha {
                     return q;
@@ -435,7 +473,7 @@ impl Search {
                 && beta > -MATE_BOUND
                 && has_non_pawn_material(pos, pos.stm)
             {
-                let r = (3 + depth / 4 + (eval - beta) / 180).min(depth - 1);
+                let r = (2 + depth / 6 + (eval - beta) / 180).min(depth - 1);
                 let mut np = *pos;
                 np.make_null_move();
                 self.prev_moves[ply] = NULL_MOVE;
@@ -460,7 +498,13 @@ impl Search {
 
         // singular extension: if the TT move looks forced, extend it
         let mut tt_extension = 0;
-        if self.use_se && excluded_here.is_null() && depth >= 8 && !tt_move.is_null() && !in_check {
+        if self.use_se
+            && excluded_here.is_null()
+            && depth >= 6
+            && !tt_move.is_null()
+            && !tt_move.is_capture()
+            && !in_check
+        {
             if let Some(p) = tt_probe {
                 if p.depth >= depth - 3
                     && (p.bound == BOUND_LOWER || p.bound == BOUND_EXACT)
@@ -468,9 +512,9 @@ impl Search {
                 {
                     let tt_score = score_from_tt(p.score, ply);
                     if tt_score.abs() < MATE_BOUND {
-                        let sb = tt_score - 2 * depth;
+                        let sb = tt_score - 3 * depth / 2;
                         self.excluded = tt_move;
-                        let score = self.search(pos, (depth - 1) / 2, sb - 1, sb, ply, false);
+                        let score = self.search(pos, (depth - 2) / 2, sb - 1, sb, ply, false);
                         self.excluded = NULL_MOVE;
                         if self.aborted {
                             return 0;
@@ -485,15 +529,16 @@ impl Search {
 
         // ProbCut: a capture that beats an inflated beta at reduced depth is a
         // strong cutoff candidate.
-        if USE_PROBCUT && !pv && !in_check && depth >= 5 && excluded_here.is_null() {
-            let pc_beta = beta + 180;
+        if USE_PROBCUT && !pv && !in_check && depth >= 6 && excluded_here.is_null() && !tt_move.is_null() {
+            self.pc_tries += 1;
+            let pc_beta = beta + 230;
             if pc_beta < MATE_BOUND {
                 let pcl = movegen::generate_captures(pos);
                 for &m in pcl.as_slice() {
                     if m == excluded_here || !pos.is_legal(m) {
                         continue;
                     }
-                    if see(pos, m) < 100 {
+                    if see(pos, m) < 0 {
                         continue;
                     }
                     let mut child = *pos;
@@ -541,7 +586,7 @@ impl Search {
                 && is_quiet
                 && legal > 1
                 && depth <= 3
-                && eval + 120 * depth <= alpha
+                && eval + 100 * depth <= alpha
             {
                 continue;
             }
@@ -551,7 +596,7 @@ impl Search {
                 && !in_check
                 && is_quiet
                 && depth <= 4
-                && legal as i32 > 4 + depth * depth
+                && legal as i32 > 3 + depth * depth / 2
                 && best_score > -MATE_BOUND
             {
                 continue;
@@ -572,7 +617,17 @@ impl Search {
 
             let mut child = *pos;
             child.make_move(m);
-            let new_depth = search_depth - 1 + if m == tt_move { tt_extension } else { 0 };
+            let recapture_ext = if ply > 0 && ply < 40 && depth >= 2 {
+                let prev = self.prev_moves[ply - 1];
+                if !prev.is_null() && prev.is_capture() && m.is_capture() {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let new_depth = search_depth - 1 + recapture_ext + if m == tt_move { tt_extension } else { 0 };
 
             let mut score;
             if legal == 1 {
@@ -623,6 +678,22 @@ impl Search {
                     if score >= beta {
                         if is_quiet {
                             self.update_quiet_stats(pos, m, depth, ply, &quiets_tried[..quiet_count]);
+                        } else if m.is_capture() {
+                            let bonus = (depth * depth * 4).min(1200);
+                            let cpt = piece_type(pos.piece_at(m.from())).index();
+                            let vpt = if m.flag() == FLAG_EP {
+                                PieceType::Pawn.index()
+                            } else {
+                                let p = pos.piece_at(m.to());
+                                if p != EMPTY {
+                                    piece_type(p).index()
+                                } else {
+                                    0
+                                }
+                            };
+                            let us = pos.stm.index();
+                            let e = &mut self.cap_hist[us][cpt][m.to() as usize][vpt];
+                            *e = (*e + bonus).min(100_000);
                         }
                         break;
                     }
@@ -636,6 +707,13 @@ impl Search {
             } else {
                 0
             };
+        }
+
+        // correction history: remember (search score - static eval)
+        if !in_check && depth >= 4 && best_score.abs() < MATE_BOUND {
+            let idx = (pos.hash as usize) & 0xffff;
+            let diff = (best_score - eval).clamp(-100, 100);
+            self.corr[idx] += (diff * 16 - self.corr[idx]) / 16;
         }
 
         let bound = if best_score >= beta {
@@ -709,6 +787,22 @@ impl Search {
                 alpha = stand;
             }
             moves = movegen::generate_captures(pos);
+            // qsearch checks: also try checking moves at shallow plies
+            if USE_QS_CHECKS && ply < 14 {
+                let all = movegen::generate_legal(pos);
+                for j in 0..all.len {
+                    let m = all.moves[j];
+                    if m.is_capture() || m.is_promo() {
+                        continue;
+                    }
+                    let mut child = *pos;
+                    child.make_move(m);
+                    if child.in_check() && moves.len < 250 {
+                        moves.moves[moves.len] = m;
+                        moves.len += 1;
+                    }
+                }
+            }
         }
         let mut scores = [0i32; 256];
         for i in 0..moves.len {
@@ -828,6 +922,7 @@ impl Search {
         let us = pos.stm.index();
         let k0 = self.killers[ply][0];
         let k1 = self.killers[ply][1];
+        let k2 = self.killers[ply][2];
 
         for i in 0..list.len {
             let m = list.moves[i];
@@ -837,26 +932,30 @@ impl Search {
             } else if m.is_promo() {
                 s = 2_200_000 + value_of(m.promo_pt());
             } else if m.is_capture() {
-                let victim = if m.flag() == FLAG_EP {
-                    value_of(PieceType::Pawn)
+                let (victim, vpt) = if m.flag() == FLAG_EP {
+                    (value_of(PieceType::Pawn), PieceType::Pawn.index())
                 } else {
                     let p = pos.piece_at(m.to());
                     if p != EMPTY {
-                        value_of(piece_type(p))
+                        (value_of(piece_type(p)), piece_type(p).index())
                     } else {
-                        0
+                        (0, 0)
                     }
                 };
                 let mover = value_of(piece_type(pos.piece_at(m.from())));
+                let cpt = piece_type(pos.piece_at(m.from())).index();
+                let ch = self.cap_hist[us][cpt][m.to() as usize][vpt].min(1000);
                 if see(pos, m) >= 0 {
-                    s = 2_000_000 + victim * 16 - mover;
+                    s = 2_000_000 + victim * 16 - mover + ch;
                 } else {
-                    s = -100_000 + victim * 16 - mover;
+                    s = -100_000 + victim * 16 - mover + ch;
                 }
             } else if m == k0 {
                 s = 1_900_000;
             } else if m == k1 {
                 s = 1_800_000;
+            } else if m == k2 {
+                s = 1_750_000;
             } else if m == counter_move {
                 s = 1_700_000;
             } else {
@@ -872,15 +971,20 @@ impl Search {
         let bonus = (depth * depth * 4).min(1200);
         let from = m.from() as usize;
         let to = m.to() as usize;
-        self.history[us][from][to] = (self.history[us][from][to] + bonus).min(200_000);
+        // history gravity: saturate smoothly instead of hard clamping
+        let h = self.history[us][from][to];
+        self.history[us][from][to] = (h + bonus - h * bonus / 16000).clamp(-200_000, 200_000);
         for &q in tried {
             if q != m && !q.is_null() {
                 let f = q.from() as usize;
                 let t = q.to() as usize;
-                self.history[us][f][t] = (self.history[us][f][t] - bonus / 2).max(-200_000);
+                let h = self.history[us][f][t];
+                let pen = bonus / 2;
+                self.history[us][f][t] = (h - pen + h * pen / 16000).clamp(-200_000, 200_000);
             }
         }
         if self.killers[ply][0] != m {
+            self.killers[ply][2] = self.killers[ply][1];
             self.killers[ply][1] = self.killers[ply][0];
             self.killers[ply][0] = m;
         }

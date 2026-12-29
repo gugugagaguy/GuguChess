@@ -90,6 +90,16 @@ impl TransTable {
     }
 
     #[inline(always)]
+    #[inline(always)]
+    pub fn prefetch(&self, hash: u64) {
+        let base = ((hash as usize) & self.mask) * 2;
+        unsafe {
+            let p = self.entries.as_ptr().add(base) as *const i8;
+            #[cfg(target_arch = "x86_64")]
+            std::arch::x86_64::_mm_prefetch(p, std::arch::x86_64::_MM_HINT_T0);
+        }
+    }
+
     pub fn probe(&self, hash: u64) -> Option<TtProbe> {
         let base = ((hash as usize) & self.mask) * 2;
         let key = (hash >> 48) as u16;

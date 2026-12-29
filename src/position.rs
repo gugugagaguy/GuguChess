@@ -31,6 +31,8 @@ pub struct Position {
     pub ep: Square,
     pub halfmove: u8,
     pub hash: u64,
+    pub psq_mg: i32,
+    pub psq_eg: i32,
 }
 
 impl Position {
@@ -45,6 +47,8 @@ impl Position {
             ep: NO_SQ,
             halfmove: 0,
             hash: 0,
+            psq_mg: 0,
+            psq_eg: 0,
         }
     }
 
@@ -127,6 +131,10 @@ impl Position {
         if pt == PieceType::King {
             self.king_sq[color.index()] = sq;
         }
+        let sign = if color == Color::White { 1 } else { -1 };
+        let (m, e) = crate::eval::psq_val(color, pt.index(), sq);
+        self.psq_mg += sign * m;
+        self.psq_eg += sign * e;
     }
 
     #[inline(always)]
@@ -137,6 +145,10 @@ impl Position {
         self.bb[pt.index()] &= !bit(sq);
         self.occ[color.index()] &= !bit(sq);
         self.hash ^= zob().piece[(color as usize) * 6 + pt.index()][sq as usize];
+        let sign = if color == Color::White { 1 } else { -1 };
+        let (m, e) = crate::eval::psq_val(color, pt.index(), sq);
+        self.psq_mg -= sign * m;
+        self.psq_eg -= sign * e;
     }
 
     pub fn make_move(&mut self, m: Move) {
