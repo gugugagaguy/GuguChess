@@ -39,7 +39,4 @@
 ## Measurement notes
 - 10+0.1, cutechess, concurrency 2, Threads=4 both sides (for SMP SPRTs)
 - Opening book: `E:\filess\openings.epd` (30 lines)
-- V3(T4) vs V1 no-book 20g: **9-11-0 = 0.725 (+169 Elo)** (2026-12-26)
-- V3(T4) vs SF2700 no-book 20g: 8-7-5 = 0.525 (+17 ±139)
-- V3(T4) vs SF2700 with book 20g: 4-9-7 = 0.375  (book hurts; avoid it for SF matches)
-- V3(T4) vs SF2800 with book 20g: 6-11-3 = 0.375
+
