@@ -5,7 +5,7 @@ modern alpha-beta search and Lazy SMP multi-threading.
 
 ## Credits
 
-- **Author**: Janardan Bora (VibeCoded)
+- **Author**: kestrelguy(VibeCoded)
 - **Co-developed with**: **Particle AI**
 
 ## Download & run
