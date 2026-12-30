@@ -42,7 +42,7 @@ impl Uci {
             let cmd = it.next().unwrap_or("");
             match cmd {
                 "uci" => {
-                    println!("id name Kestrel 0.1");
+                    println!("id name GuguChess 1.5.4");
                     println!("id author Janardan Bora");
                     println!("option name Hash type spin default 64 min 1 max 2048");
                     println!("option name Threads type spin default 1 min 1 max 16");

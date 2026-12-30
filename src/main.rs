@@ -1,14 +1,14 @@
-use kestrel::perft;
-use kestrel::position::Position;
-use kestrel::search::{Limits, Search};
-use kestrel::uci::Uci;
+use guguchess::perft;
+use guguchess::position::Position;
+use guguchess::search::{Limits, Search};
+use guguchess::uci::Uci;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("epd") {
-        let path = args.get(2).expect("usage: kestrel epd <file.epd> [t<ms>|d<depth>]");
+        let path = args.get(2).expect("usage: guguchess epd <file.epd> [t<ms>|d<depth>]");
         let spec = args.get(3).cloned().unwrap_or_else(|| "t500".to_string());
         let mut limits = Limits::default();
         if let Some(rest) = spec.strip_prefix('t') {

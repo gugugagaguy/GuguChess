@@ -147,8 +147,8 @@ const EG_PST: [[i32; 64]; 6] = [
 const MOB_MG: [i32; 6] = [0, 4, 3, 2, 1, 0];
 const MOB_EG: [i32; 6] = [0, 4, 3, 4, 2, 0];
 
-const PASSED_MG: [i32; 8] = [0, 4, 8, 18, 40, 75, 130, 0];
-const PASSED_EG: [i32; 8] = [0, 10, 16, 32, 65, 110, 170, 0];
+const PASSED_MG: [i32; 8] = [0, 5, 10, 22, 48, 88, 150, 0];
+const PASSED_EG: [i32; 8] = [0, 12, 20, 40, 80, 135, 240, 0];
 
 const ATTACK_WEIGHT: [i32; 6] = [0, 2, 2, 3, 4, 0];
 // King-safety rework: piece-type attacker weights (P N B R Q K) and a capped lookup table.

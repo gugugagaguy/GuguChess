@@ -1,11 +1,11 @@
 [package]
-name = "kestrel"
-version = "0.1.0"
+name = "guguchess"
+version = "1.5.4"
 edition = "2021"
-description = "Kestrel UCI chess engine"
+description = "GuguChess UCI chess engine (previously Kestrel)"
 
 [[bin]]
-name = "kestrel"
+name = "guguchess"
 path = "src/main.rs"
 
 [dependencies]

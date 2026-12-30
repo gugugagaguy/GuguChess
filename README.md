@@ -1,6 +1,6 @@
-# Kestrel
+# GuguChess
 
-A UCI chess engine written in Rust. Pure hand-crafted evaluation (HCE) with a
+A UCI chess engine written in Rust. Previously known as **Kestrel**. Pure hand-crafted evaluation (HCE) with a
 modern alpha-beta search and Lazy SMP multi-threading.
 
 ## Credits
@@ -11,13 +11,13 @@ modern alpha-beta search and Lazy SMP multi-threading.
 ## Download & run
 
 Grab a ready-to-run binary from [`releases/`](releases/) (Windows x64) — e.g.
-`releases/kestrel_1.5.3.exe`. See [`VERSIONS.md`](VERSIONS.md) for the
+`releases/guguchess_1.5.4.exe`. See [`VERSIONS.md`](VERSIONS.md) for the
 version history and what changed in each.
 
 It is a normal UCI engine. Quick check:
 
 ```
-kestrel_1.5.3.exe
+guguchess_1.5.4.exe
 uci
 isready
 position startpos
@@ -28,7 +28,7 @@ Play it against another engine with cutechess-cli:
 
 ```
 cutechess-cli.exe ^
-  -engine cmd=kestrel_1.5.3.exe name=Kestrel proto=uci ^
+  -engine cmd=guguchess_1.5.4.exe name=GuguChess proto=uci ^
   -engine cmd=stockfish.exe name=SF proto=uci ^
   -each tc=10+0.1 -rounds 10 -repeat ^
   -openings file=openings.epd format=epd order=random
@@ -40,7 +40,7 @@ cutechess-cli.exe ^
 cargo build --release
 ```
 
-The binary is `target/release/kestrel.exe` (Windows).
+The binary is `target/release/guguchess.exe` (Windows).
 
 ## Features
 
