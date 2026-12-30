@@ -23,6 +23,7 @@ Numbering: minor bump for big gains, patch for small accepted steps.
 | **1.5** | kestrel_1.5.exe | correction history + material imbalance | **+29** |
 | 1.5.1 | kestrel_1.5.1.exe | space, endgame scaling, trapped pieces, virtual king mobility | ~0 |
 | 1.5.2 | kestrel_1.5.2.exe | incremental PSQT evaluation (eval speed +18.6%) | 0.507 |
+| 1.5.3 | kestrel_1.5.3.exe | threat eval v2 (per-target attacked pieces, defended/hanging bonus) + KS5 (quadratic attacker scaling, weak ring squares, no-queen damping) | 0.490 @ 155g, SPRT running |
 
 Failed / not shipped (kept out): ProbCut (both versions), continuation history,
 candidate-passed/phalanx/backward pawn bundle (evalC), king-tropism bundle (bundle4),

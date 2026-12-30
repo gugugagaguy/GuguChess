@@ -12,6 +12,7 @@ use std::time::Instant;
 pub const MAX_PLY: usize = 128;
 
 const CONTEMPT: i32 = 15;
+const USE_RECAPTURE: bool = false;
 const USE_QS_CHECKS: bool = false;
 const USE_PROBCUT: bool = false;
 const USE_RAZOR: bool = true;
@@ -617,9 +618,9 @@ impl Search {
 
             let mut child = *pos;
             child.make_move(m);
-            let recapture_ext = if ply > 0 && ply < 40 && depth >= 2 {
+            let recapture_ext = if USE_RECAPTURE && ply > 0 && ply < 40 && depth >= 2 {
                 let prev = self.prev_moves[ply - 1];
-                if !prev.is_null() && prev.is_capture() && m.is_capture() {
+                if !prev.is_null() && prev.is_capture() && m.is_capture() && m.to() == prev.to() {
                     1
                 } else {
                     0

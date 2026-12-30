@@ -11,13 +11,13 @@ modern alpha-beta search and Lazy SMP multi-threading.
 ## Download & run
 
 Grab a ready-to-run binary from [`releases/`](releases/) (Windows x64) — e.g.
-`releases/kestrel_1.5.2.exe`. See [`VERSIONS.md`](VERSIONS.md) for the
+`releases/kestrel_1.5.3.exe`. See [`VERSIONS.md`](VERSIONS.md) for the
 version history and what changed in each.
 
 It is a normal UCI engine. Quick check:
 
 ```
-kestrel_1.5.2.exe
+kestrel_1.5.3.exe
 uci
 isready
 position startpos
@@ -28,7 +28,7 @@ Play it against another engine with cutechess-cli:
 
 ```
 cutechess-cli.exe ^
-  -engine cmd=kestrel_1.5.2.exe name=Kestrel proto=uci ^
+  -engine cmd=kestrel_1.5.3.exe name=Kestrel proto=uci ^
   -engine cmd=stockfish.exe name=SF proto=uci ^
   -each tc=10+0.1 -rounds 10 -repeat ^
   -openings file=openings.epd format=epd order=random
@@ -64,8 +64,11 @@ The binary is `target/release/kestrel.exe` (Windows).
 - Pawn structure: isolated, doubled, connected, passed (with pawn hash cache),
   rook behind passed pawn, king proximity to passed pawns, rule of the square
 - King safety: pawn shield, open files, attack units, escape-square factor,
-  pawn storm, KS4 shield attackers
-- Threat evaluation, space, tempo (phase-scaled), trapped pieces, virtual king mobility
+  pawn storm, KS4 shield attackers, quadratic attacker scaling, weak ring
+  squares, no-queen attenuation (KS5)
+- Threat evaluation v2: piece attacks on minors/rooks/queens counted per target,
+  defended vs undefended (hanging) bonus, plus pawn threats
+- Space, tempo (phase-scaled), trapped pieces, virtual king mobility
 - Material imbalance, correction history, 50-move/endgame scaling
 - Opposite-bishop scaling, insufficient-material detection
 

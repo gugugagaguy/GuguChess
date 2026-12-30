@@ -257,12 +257,19 @@ impl Position {
         let to = m.to();
         let ksq = self.king_sq[us.index()];
 
-        // Captures (incl. en passant) change the enemy bitboards, so the
-        // occupancy-only shortcut cannot be used for them: simulate fully.
+        // Captures: occupancy-based fast path, excluding the captured piece
+        // from the enemy occupancy. En passant (captured off-square) simulates.
         if m.is_capture() {
-            let mut p = *self;
-            p.make_move(m);
-            return !p.is_attacked(p.king_sq[us.index()], them);
+            if m.flag() == FLAG_EP {
+                let mut p = *self;
+                p.make_move(m);
+                return !p.is_attacked(p.king_sq[us.index()], them);
+            }
+            let occ = self.occupied();
+            let occ_after = (occ & !bit(from)) | bit(to);
+            let them_occ_after = self.occ[them.index()] & !bit(to);
+            let kt = if from == ksq { to } else { ksq };
+            return self.attackers_to(kt, occ_after) & them_occ_after == 0;
         }
         // Castling path legality is validated during move generation.
         if m.is_castle() {

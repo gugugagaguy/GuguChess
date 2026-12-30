@@ -322,9 +322,8 @@ fn pawn_eval(pos: &Position) -> (i32, i32) {
 }
 
 fn pawn_eval_cached(pos: &Position) -> (i32, i32) {
-    let wp = pos.pieces_bb(PieceType::Pawn, Color::White);
-    let bp = pos.pieces_bb(PieceType::Pawn, Color::Black);
-    let h = pawn_hash(wp, bp);
+    // Key on the incrementally-maintained full position hash (no pawn loop).
+    let h = pos.hash;
     PAWN_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         let idx = (h as usize) & (PAWN_CACHE_SIZE - 1);
@@ -338,8 +337,28 @@ fn pawn_eval_cached(pos: &Position) -> (i32, i32) {
     })
 }
 
+thread_local! {
+    static EVAL_CACHE: RefCell<Vec<(u64, i32)>> = RefCell::new(vec![(0u64, 0i32); 1 << 16]);
+}
+
 pub fn evaluate(pos: &Position) -> i32 {
-    evaluate_hand(pos)
+    // 50-move scaling depends on halfmove, which is not part of pos.hash:
+    // bypass the cache when the scaling is active.
+    if pos.halfmove >= 80 {
+        return evaluate_hand(pos);
+    }
+    let h = pos.hash;
+    EVAL_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let idx = (h as usize) & ((1 << 16) - 1);
+        let e = c[idx];
+        if e.0 == h && h != 0 {
+            return e.1;
+        }
+        let v = evaluate_hand(pos);
+        c[idx] = (h, v);
+        v
+    })
 }
 
 pub fn evaluate_hand(pos: &Position) -> i32 {
@@ -358,6 +377,8 @@ pub fn evaluate_hand(pos: &Position) -> i32 {
     let b_pawn_att = pawn_attack_map(Color::Black, black_pawns);
 
 
+    let mut attack_maps = [0u64; 2];
+
     for color in [Color::White, Color::Black] {
         let sign = if color == Color::White { 1 } else { -1 };
         let own_occ = pos.occ[color.index()];
@@ -367,6 +388,7 @@ pub fn evaluate_hand(pos: &Position) -> i32 {
         let opp_pawn_att = if color == Color::White { b_pawn_att } else { w_pawn_att };
 
         // Material, PST, mobility
+        let mut attack_map = 0u64;
         for pt in [
             PieceType::Pawn,
             PieceType::Knight,
@@ -380,25 +402,29 @@ pub fn evaluate_hand(pos: &Position) -> i32 {
                 let sq = pop_lsb(&mut bb);
                 phase += PHASE_INC[pt.index()];
 
-                let mobility = match pt {
-                    PieceType::Knight => {
-                        popcount(knight_attacks(sq) & !own_occ & !opp_pawn_att) as i32
-                    }
-                    PieceType::Bishop => {
-                        popcount(bishop_attacks(sq, occ) & !own_occ & !opp_pawn_att) as i32
-                    }
-                    PieceType::Rook => {
-                        popcount(rook_attacks(sq, occ) & !own_occ & !opp_pawn_att) as i32
-                    }
-                    PieceType::Queen => {
-                        popcount(queen_attacks(sq, occ) & !own_occ & !opp_pawn_att) as i32
-                    }
+                let attacks = match pt {
+                    PieceType::Knight => knight_attacks(sq),
+                    PieceType::Bishop => bishop_attacks(sq, occ),
+                    PieceType::Rook => rook_attacks(sq, occ),
+                    PieceType::Queen => queen_attacks(sq, occ),
                     _ => 0,
+                };
+                if matches!(
+                    pt,
+                    PieceType::Knight | PieceType::Bishop | PieceType::Rook | PieceType::Queen
+                ) {
+                    attack_map |= attacks;
+                }
+                let mobility = if attacks != 0 {
+                    popcount(attacks & !own_occ & !opp_pawn_att) as i32
+                } else {
+                    0
                 };
                 mg += sign * mobility * MOB_MG[pt.index()];
                 eg += sign * mobility * MOB_EG[pt.index()];
             }
         }
+        attack_maps[color.index()] = attack_map;
 
         // Bishop pair
         if popcount(pos.pieces_bb(PieceType::Bishop, color)) >= 2 {
@@ -583,18 +609,6 @@ pub fn evaluate_hand(pos: &Position) -> i32 {
 
         // Pawn structure is evaluated (cached) after the per-color loop.
 
-        // Threat eval (C2): pawn attacks on enemy pieces, MG-only, 1/4 values.
-        if THREAT_EVAL {
-            let own_pawn_att = if color == Color::White { w_pawn_att } else { b_pawn_att };
-            let opp_minors = pos.pieces_bb(PieceType::Knight, color.flip())
-                | pos.pieces_bb(PieceType::Bishop, color.flip());
-            let opp_majors = pos.pieces_bb(PieceType::Rook, color.flip())
-                | pos.pieces_bb(PieceType::Queen, color.flip());
-            let pt_minor = popcount(own_pawn_att & opp_minors) as i32;
-            let pt_major = popcount(own_pawn_att & opp_majors) as i32;
-            mg += sign * (pt_minor * 12 + pt_major * 18);
-        }
-
         // King safety (midgame only)
         let ksq = pos.king_sq[color.index()];
         let kf = file_of(ksq);
@@ -648,6 +662,11 @@ pub fn evaluate_hand(pos: &Position) -> i32 {
         let pawn_attackers = popcount(enemy_pawn_attacks & ring) as i32;
         let mut units = pawn_attackers;
         let mut attackers = pawn_attackers;
+        // KS5: weak squares in the king ring (not protected by our pawns).
+        {
+            let weak = popcount((ring & !bit(ksq)) & !our_pawn_att) as i32;
+            mg -= sign * weak * 3;
+        }
         // KS4: enemy pieces attacking our king-shield pawns (ring pawns).
         let shield_pawns = own_pawns & ring;
         let mut shield_attackers = 0i32;
@@ -703,7 +722,13 @@ pub fn evaluate_hand(pos: &Position) -> i32 {
             }
         }
         if attackers >= 2 {
-            let base = KS_TABLE[units.min(15) as usize];
+            let mut base = KS_TABLE[units.min(15) as usize];
+            // KS5: quadratic attacker scaling.
+            base += units * units / 4;
+            // KS5: an attack without a queen is much less dangerous.
+            if pos.pieces_bb(PieceType::Queen, color.flip()) == 0 {
+                base = base * 3 / 5;
+            }
             // escape-square factor: fewer escapes -> more danger
             let mut escapes = 0i32;
             let mut nb = king_attacks(ksq) & !own_occ;
@@ -716,7 +741,8 @@ pub fn evaluate_hand(pos: &Position) -> i32 {
             let scaled = base * (8 - escapes.min(8)) / 8;
             mg -= sign * scaled;
         } else if attackers == 1 {
-            mg -= sign * 12;
+            let pen = if pos.pieces_bb(PieceType::Queen, color.flip()) == 0 { 6 } else { 12 };
+            mg -= sign * pen;
         }
         if shield_attackers > 0 {
             mg -= sign * (shield_attackers * 8).min(40);
@@ -759,6 +785,36 @@ pub fn evaluate_hand(pos: &Position) -> i32 {
                     eg += sign * ((7 - myd).max(0) * 4 - (7 - okd).max(0) * 5);
                 }
             }
+        }
+    }
+
+    // Threat eval v2: each attacked enemy piece counts once; the bonus depends
+    // on the victim type and whether it is defended at all.
+    {
+        let pawn_att = [w_pawn_att, b_pawn_att];
+        for color in [Color::White, Color::Black] {
+            let sign = if color == Color::White { 1 } else { -1 };
+            let us = color.index();
+            let them = color.flip().index();
+            let opp_minors = pos.pieces_bb(PieceType::Knight, color.flip())
+                | pos.pieces_bb(PieceType::Bishop, color.flip());
+            let opp_rooks = pos.pieces_bb(PieceType::Rook, color.flip());
+            let opp_queens = pos.pieces_bb(PieceType::Queen, color.flip());
+            let defended = attack_maps[them] | pawn_att[them];
+            let att = attack_maps[us] | pawn_att[us];
+
+            let t_minor = popcount(att & opp_minors) as i32;
+            let t_rook = popcount(att & opp_rooks) as i32;
+            let t_queen = popcount(att & opp_queens) as i32;
+            mg += sign * (t_minor * 5 + t_rook * 10 + t_queen * 16);
+            eg += sign * (t_minor * 3 + t_rook * 6 + t_queen * 10);
+
+            let h = att & !defended;
+            let h_minor = popcount(h & opp_minors) as i32;
+            let h_rook = popcount(h & opp_rooks) as i32;
+            let h_queen = popcount(h & opp_queens) as i32;
+            mg += sign * (h_minor * 8 + h_rook * 12 + h_queen * 16);
+            eg += sign * (h_minor * 5 + h_rook * 8 + h_queen * 10);
         }
     }
 
