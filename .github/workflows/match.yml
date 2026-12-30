@@ -1,0 +1,75 @@
+name: Kestrel vs Stockfish
+on: workflow_dispatch
+jobs:
+  match:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Kestrel
+        run: |
+          cargo build --release
+          cp target/release/kestrel ./kestrel
+
+      - name: Get fastchess + Stockfish
+        run: |
+          curl -sL https://github.com/Disservin/fastchess/releases/download/v1.8.3-alpha/fastchess-linux-x86-64.tar -o fc.tar
+          mkdir fc && tar xf fc.tar -C fc
+          curl -sL https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-linux-x86-64-universal.tar.gz -o sf.tar.gz
+          mkdir sf && tar xzf sf.tar.gz -C sf
+          echo "FC=$(find fc -type f -name fastchess | head -1)" >> $GITHUB_ENV
+          echo "SF=$(find sf -type f -name 'stockfish-linux-x86-64-avx2' | head -1)" >> $GITHUB_ENV
+
+      - name: Play 50 games (5+0.1, 1 thread)
+        run: |
+          chmod +x "$FC" "$SF" ./kestrel
+          "$FC" \
+            -engine cmd=./kestrel name=Kestrel_1.5.3 proto=uci option.Threads=1 option.Hash=64 \
+            -engine cmd="$SF" name=SF19 proto=uci option.Threads=1 option.Hash=128 \
+            -each tc=5+0.1 -rounds 25 -games 2 -repeat -concurrency 1 \
+            -openings file=openings.epd format=epd order=random \
+            -resign movecount=6 score=700 -draw movenumber=50 movecount=8 score=12 \
+            -pgnout file=kestrel_vs_sf19.pgn -ratinginterval 5
+
+      - name: Stockfish blunder analysis
+        run: |
+          pip install python-chess
+          python3 - <<'PY'
+          import chess, chess.pgn, chess.engine, json
+          eng = chess.engine.SimpleEngine.popen_uci(__import__('os').environ['SF'])
+          eng.configure({"Threads":1,"Hash":256})
+          rows=[]
+          for i in range(50):
+              g=chess.pgn.read_game(open("kestrel_vs_sf19.pgn")) if i==0 else None
+          # iterate all games properly
+          pgn=open("kestrel_vs_sf19.pgn")
+          while True:
+              g=chess.pgn.read_game(pgn)
+              if g is None: break
+              board=g.board(); node=g
+              white_is_kestrel = "Kestrel" in g.headers.get("White","")
+              for move in g.mainline_moves():
+                  kestrel_to_move = (board.turn==chess.WHITE)==white_is_kestrel
+                  if kestrel_to_move:
+                      info=eng.analyse(board, chess.engine.Limit(time=0.25))
+                      best=info["score"].pov(board.turn).score(mate_score=10000)
+                      b2=board.copy(); b2.push(move)
+                      info2=eng.analyse(b2, chess.engine.Limit(time=0.25))
+                      played=info2["score"].pov(board.turn).score(mate_score=10000)
+                      cpl=max(0,best-played)
+                      if cpl>=100:
+                          rows.append({"fen":board.fen(),"played":move.uci(),
+                              "best":info["pv"][0].uci() if info.get("pv") else "?",
+                              "cpl":cpl,"tag":"blunder" if cpl>=300 else "mistake"})
+                  board.push(move)
+          eng.quit()
+          json.dump(rows,open("blunders.json","w"),indent=1)
+          print(f"Flagged {len(rows)} mistakes/blunders")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: match-results
+          path: |
+            kestrel_vs_sf19.pgn
+            blunders.json
