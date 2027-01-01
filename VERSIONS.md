@@ -27,6 +27,7 @@ Rename note: the engine was previously called **Kestrel**; it is now **GuguChess
 | 1.5.2 | guguchess_1.5.2.exe | incremental PSQT evaluation (eval speed +18.6%) | 0.507 |
 | 1.5.3 | guguchess_1.5.3.exe | threat eval v2 (per-target attacked pieces, defended/hanging bonus) + KS5 (quadratic attacker scaling, weak ring squares, no-queen damping) | 0.500 @ 200g (tie) |
 | **1.5.4** | guguchess_1.5.4.exe | **new baseline**: 1.5.3 + steeper passed-pawn MG/EG values, renamed to GuguChess | 0.520 @ 200g vs 1.5.2 |
+| **1.5.5** | guguchess_1.5.5.exe | **GuguChess 2 eval**: new attack-map based HCE (mobility, value-aware threats, quadratic king safety, pawn structure, outposts, passers) | **0.578 @ 200g vs 1.5.4 (~+55 Elo)** |
 
 Failed / not shipped (kept out): ProbCut (both versions), continuation history,
 candidate-passed/phalanx/backward pawn bundle (evalC), king-tropism bundle (bundle4),

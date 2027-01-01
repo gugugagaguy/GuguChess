@@ -1,22 +1,14 @@
+//! GuguChess 2 evaluation - attack-map based tapered HCE.
+
 use crate::bitboard::*;
 use crate::position::Position;
 use crate::types::*;
-use std::cell::RefCell;
-use std::sync::OnceLock;
-
-const USE_PAWN_HASH: bool = true;
-// C2 threat-eval retry: MG-only, 1/4 values (toggle for SPRT).
-const THREAT_EVAL: bool = true;
-// Eval bundle: knight-on-rim, pawn islands, pawn-protected pieces, bad bishop.
-const EVAL_BUNDLE: bool = true;
 
 const MG_VALUE: [i32; 6] = [82, 337, 365, 477, 1025, 0];
 const EG_VALUE: [i32; 6] = [94, 281, 297, 512, 936, 0];
 const PHASE_INC: [i32; 6] = [0, 1, 1, 2, 4, 0];
 const PHASE_MAX: i32 = 24;
 
-// Piece-square tables, printed rank-8-first (a8..h8 on the first row).
-#[rustfmt::skip]
 const MG_PST: [[i32; 64]; 6] = [
     [ // Pawn
           0,   0,   0,   0,   0,   0,   0,   0,
@@ -146,14 +138,9 @@ const EG_PST: [[i32; 64]; 6] = [
 
 const MOB_MG: [i32; 6] = [0, 4, 3, 2, 1, 0];
 const MOB_EG: [i32; 6] = [0, 4, 3, 4, 2, 0];
-
 const PASSED_MG: [i32; 8] = [0, 5, 10, 22, 48, 88, 150, 0];
 const PASSED_EG: [i32; 8] = [0, 12, 20, 40, 80, 135, 240, 0];
-
-const ATTACK_WEIGHT: [i32; 6] = [0, 2, 2, 3, 4, 0];
-// King-safety rework: piece-type attacker weights (P N B R Q K) and a capped lookup table.
 const KS_WEIGHT: [i32; 6] = [1, 2, 3, 3, 5, 0];
-const KS_TABLE: [i32; 16] = [0, 0, 15, 35, 55, 75, 95, 115, 135, 150, 165, 175, 185, 190, 195, 200];
 
 #[inline(always)]
 pub fn pst_idx(color: Color, sq: Square) -> usize {
@@ -174,7 +161,7 @@ pub fn psq_val(color: Color, pt: usize, sq: Square) -> (i32, i32) {
 }
 
 fn pawn_attack_map(color: Color, mut pawns: u64) -> u64 {
-    let mut att = 0;
+    let mut att = 0u64;
     while pawns != 0 {
         let sq = pop_lsb(&mut pawns);
         att |= pawn_attacks(color, sq);
@@ -218,177 +205,59 @@ pub fn insufficient_material(pos: &Position) -> bool {
     false
 }
 
-#[derive(Copy, Clone)]
-struct PawnEntry {
-    key: u64,
-    mg: i16,
-    eg: i16,
-}
-
-const PAWN_CACHE_SIZE: usize = 1 << 14;
-
-thread_local! {
-    static PAWN_CACHE: RefCell<Vec<PawnEntry>> =
-        RefCell::new(vec![PawnEntry { key: 0, mg: 0, eg: 0 }; PAWN_CACHE_SIZE]);
-}
-
-static PAWN_Z: OnceLock<[[u64; 64]; 2]> = OnceLock::new();
-
-fn pawn_z() -> &'static [[u64; 64]; 2] {
-    PAWN_Z.get_or_init(|| {
-        let mut t = [[0u64; 64]; 2];
-        let mut seed = 0x123456789abcdef0u64;
-        for c in 0..2 {
-            for s in 0..64 {
-                seed = seed.wrapping_add(0x9e3779b97f4a7c15);
-                let mut x = seed;
-                x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-                x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-                t[c][s] = x ^ (x >> 31);
-            }
-        }
-        t
-    })
-}
-
-fn pawn_hash(wp: u64, bp: u64) -> u64 {
-    let z = pawn_z();
-    let mut h = 0u64;
-    let mut x = wp;
-    while x != 0 {
-        let sq = x.trailing_zeros() as usize;
-        h ^= z[0][sq];
-        x &= x - 1;
-    }
-    let mut x = bp;
-    while x != 0 {
-        let sq = x.trailing_zeros() as usize;
-        h ^= z[1][sq];
-        x &= x - 1;
-    }
-    h
-}
-
-fn pawn_eval(pos: &Position) -> (i32, i32) {
-    let mut mg = 0i32;
-    let mut eg = 0i32;
-    let white_pawns = pos.pieces_bb(PieceType::Pawn, Color::White);
-    let black_pawns = pos.pieces_bb(PieceType::Pawn, Color::Black);
-
-    for color in [Color::White, Color::Black] {
-        let sign = if color == Color::White { 1 } else { -1 };
-        let own_pawns = if color == Color::White { white_pawns } else { black_pawns };
-        let opp_pawns = if color == Color::White { black_pawns } else { white_pawns };
-
-        let mut file_counts = [0i32; 8];
-        let mut pawns = own_pawns;
-        while pawns != 0 {
-            let sq = pop_lsb(&mut pawns);
-            let f = file_of(sq) as usize;
-            let r = rank_of(sq);
-            file_counts[f] += 1;
-
-            let iso = file_counts[f] == 1
-                && (f == 0 || (own_pawns & (FILE_A << (f - 1))) == 0)
-                && (f == 7 || (own_pawns & (FILE_A << (f + 1))) == 0);
-            if iso {
-                mg -= sign * 13;
-                eg -= sign * 9;
-            }
-
-            if passed_mask(color, sq) & opp_pawns == 0 {
-                let rel_rank = if color == Color::White {
-                    r as usize
-                } else {
-                    (7 - r) as usize
-                };
-                mg += sign * PASSED_MG[rel_rank];
-                eg += sign * PASSED_EG[rel_rank];
-            }
-
-            if pawn_attacks(color.flip(), sq) & own_pawns != 0 {
-                mg += sign * 5;
-                eg += sign * 3;
-            }
-        }
-        for f in 0..8 {
-            if file_counts[f] > 1 {
-                mg -= sign * (file_counts[f] - 1) * 11;
-                eg -= sign * (file_counts[f] - 1) * 18;
-            }
-        }
-    }
-    (mg, eg)
-}
-
-fn pawn_eval_cached(pos: &Position) -> (i32, i32) {
-    // Key on the incrementally-maintained full position hash (no pawn loop).
-    let h = pos.hash;
-    PAWN_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        let idx = (h as usize) & (PAWN_CACHE_SIZE - 1);
-        let e = c[idx];
-        if e.key == h {
-            return (e.mg as i32, e.eg as i32);
-        }
-        let (mg, eg) = pawn_eval(pos);
-        c[idx] = PawnEntry { key: h, mg: mg as i16, eg: eg as i16 };
-        (mg, eg)
-    })
-}
-
-thread_local! {
-    static EVAL_CACHE: RefCell<Vec<(u64, i32)>> = RefCell::new(vec![(0u64, 0i32); 1 << 16]);
-}
-
 pub fn evaluate(pos: &Position) -> i32 {
-    // 50-move scaling depends on halfmove, which is not part of pos.hash:
-    // bypass the cache when the scaling is active.
-    if pos.halfmove >= 80 {
-        return evaluate_hand(pos);
-    }
-    let h = pos.hash;
-    EVAL_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        let idx = (h as usize) & ((1 << 16) - 1);
-        let e = c[idx];
-        if e.0 == h && h != 0 {
-            return e.1;
-        }
-        let v = evaluate_hand(pos);
-        c[idx] = (h, v);
-        v
-    })
+    evaluate_hand(pos)
 }
 
 pub fn evaluate_hand(pos: &Position) -> i32 {
-    if insufficient_material(pos) {
-        return 0;
+    let occ = pos.occupied();
+    let wp = pos.pieces_bb(PieceType::Pawn, Color::White);
+    let bp = pos.pieces_bb(PieceType::Pawn, Color::Black);
+    let pawn_att = [
+        pawn_attack_map(Color::White, wp),
+        pawn_attack_map(Color::Black, bp),
+    ];
+
+    // attack maps per color per piece type (N=1 B=2 R=3 Q=4)
+    let mut att = [[0u64; 6]; 2];
+    for color in [Color::White, Color::Black] {
+        let ci = color.index();
+        let mut bb = pos.pieces_bb(PieceType::Knight, color);
+        while bb != 0 {
+            let sq = pop_lsb(&mut bb);
+            att[ci][1] |= knight_attacks(sq);
+        }
+        let mut bb = pos.pieces_bb(PieceType::Bishop, color);
+        while bb != 0 {
+            let sq = pop_lsb(&mut bb);
+            att[ci][2] |= bishop_attacks(sq, occ);
+        }
+        let mut bb = pos.pieces_bb(PieceType::Rook, color);
+        while bb != 0 {
+            let sq = pop_lsb(&mut bb);
+            att[ci][3] |= rook_attacks(sq, occ);
+        }
+        let mut bb = pos.pieces_bb(PieceType::Queen, color);
+        while bb != 0 {
+            let sq = pop_lsb(&mut bb);
+            att[ci][4] |= queen_attacks(sq, occ);
+        }
     }
 
-    let mut mg = pos.psq_mg;
-    let mut eg = pos.psq_eg;
+    let mut mg = 0i32;
+    let mut eg = 0i32;
     let mut phase = 0i32;
-
-    let occ = pos.occupied();
-    let white_pawns = pos.pieces_bb(PieceType::Pawn, Color::White);
-    let black_pawns = pos.pieces_bb(PieceType::Pawn, Color::Black);
-    let w_pawn_att = pawn_attack_map(Color::White, white_pawns);
-    let b_pawn_att = pawn_attack_map(Color::Black, black_pawns);
-
-
-    let mut attack_maps = [0u64; 2];
 
     for color in [Color::White, Color::Black] {
         let sign = if color == Color::White { 1 } else { -1 };
-        let own_occ = pos.occ[color.index()];
-        let opp_occ = pos.occ[color.flip().index()];
-        let own_pawns = if color == Color::White { white_pawns } else { black_pawns };
-        let opp_pawns = if color == Color::White { black_pawns } else { white_pawns };
-        let opp_pawn_att = if color == Color::White { b_pawn_att } else { w_pawn_att };
+        let us = color.index();
+        let them = color.flip().index();
+        let own_occ = pos.occ[us];
+        let opp_pawn_att = pawn_att[them];
+        let own_pawns = pos.pieces_bb(PieceType::Pawn, color);
+        let opp_pawns = pos.pieces_bb(PieceType::Pawn, color.flip());
 
-        // Material, PST, mobility
-        let mut attack_map = 0u64;
+        // material + PSQT + phase
         for pt in [
             PieceType::Pawn,
             PieceType::Knight,
@@ -401,50 +270,43 @@ pub fn evaluate_hand(pos: &Position) -> i32 {
             while bb != 0 {
                 let sq = pop_lsb(&mut bb);
                 phase += PHASE_INC[pt.index()];
-
-                let attacks = match pt {
-                    PieceType::Knight => knight_attacks(sq),
-                    PieceType::Bishop => bishop_attacks(sq, occ),
-                    PieceType::Rook => rook_attacks(sq, occ),
-                    PieceType::Queen => queen_attacks(sq, occ),
-                    _ => 0,
-                };
-                if matches!(
-                    pt,
-                    PieceType::Knight | PieceType::Bishop | PieceType::Rook | PieceType::Queen
-                ) {
-                    attack_map |= attacks;
-                }
-                let mobility = if attacks != 0 {
-                    popcount(attacks & !own_occ & !opp_pawn_att) as i32
-                } else {
-                    0
-                };
-                mg += sign * mobility * MOB_MG[pt.index()];
-                eg += sign * mobility * MOB_EG[pt.index()];
+                let (m, e) = psq_val(color, pt.index(), sq);
+                mg += sign * m;
+                eg += sign * e;
             }
         }
-        attack_maps[color.index()] = attack_map;
 
-        // Bishop pair
-        if popcount(pos.pieces_bb(PieceType::Bishop, color)) >= 2 {
-            mg += sign * 26;
-            eg += sign * 44;
+        // mobility
+        for pt in [
+            PieceType::Knight,
+            PieceType::Bishop,
+            PieceType::Rook,
+            PieceType::Queen,
+        ] {
+            let mob = popcount(att[us][pt.index()] & !own_occ & !opp_pawn_att) as i32;
+            mg += sign * mob * MOB_MG[pt.index()];
+            eg += sign * mob * MOB_EG[pt.index()];
         }
 
-        // Rooks: open/semi-open files and 7th rank
-        let mut rooks = pos.pieces_bb(PieceType::Rook, color);
-        while rooks != 0 {
-            let sq = pop_lsb(&mut rooks);
+        // bishop pair
+        if popcount(pos.pieces_bb(PieceType::Bishop, color)) >= 2 {
+            mg += sign * 30;
+            eg += sign * 48;
+        }
+
+        // rooks: open / semi-open files and 7th rank
+        let mut rk = pos.pieces_bb(PieceType::Rook, color);
+        while rk != 0 {
+            let sq = pop_lsb(&mut rk);
             let f = file_of(sq);
-            let file_mask = FILE_A << f;
-            if file_mask & own_pawns == 0 {
-                if file_mask & opp_pawns == 0 {
-                    mg += sign * 25;
-                    eg += sign * 12;
+            let fmask = FILE_A << f;
+            if fmask & own_pawns == 0 {
+                if fmask & opp_pawns == 0 {
+                    mg += sign * 28;
+                    eg += sign * 15;
                 } else {
-                    mg += sign * 11;
-                    eg += sign * 7;
+                    mg += sign * 13;
+                    eg += sign * 8;
                 }
             }
             let seventh = if color == Color::White { 6 } else { 1 };
@@ -454,397 +316,129 @@ pub fn evaluate_hand(pos: &Position) -> i32 {
             }
         }
 
-        // Knight outposts: supported by a pawn, not attackable by enemy pawns
-        let mut knights = pos.pieces_bb(PieceType::Knight, color);
-        while knights != 0 {
-            let sq = pop_lsb(&mut knights);
-            let r = rank_of(sq);
-            let good_rank = if color == Color::White {
-                (3..=5).contains(&r)
-            } else {
-                (2..=4).contains(&r)
-            };
-            if good_rank
-                && pawn_attacks(color.flip(), sq) & own_pawns != 0
-                && passed_mask(color, sq) & opp_pawns == 0
-            {
-                mg += sign * 26;
-                eg += sign * 14;
-            }
-        }
+        // threats (value-aware, from the attack maps)
+        let opp_minors = pos.pieces_bb(PieceType::Knight, color.flip())
+            | pos.pieces_bb(PieceType::Bishop, color.flip());
+        let opp_rooks = pos.pieces_bb(PieceType::Rook, color.flip());
+        let opp_queens = pos.pieces_bb(PieceType::Queen, color.flip());
+        let minor_att = att[us][1] | att[us][2];
 
-        // Eval bundle: knight on rim, pawn islands, pawn-protected pieces, bad bishop.
-        if EVAL_BUNDLE {
-            let mut kr = pos.pieces_bb(PieceType::Knight, color);
-            while kr != 0 {
-                let sq = pop_lsb(&mut kr);
-                let f = file_of(sq);
-                if f == 0 || f == 7 {
-                    mg -= sign * 12;
-                    eg -= sign * 8;
-                }
-            }
-            let mut islands = 0i32;
-            let mut last = false;
-            for f in 0..8u8 {
-                let has = own_pawns & (FILE_A << f) != 0;
-                if has && !last {
-                    islands += 1;
-                }
-                last = has;
-            }
-            if islands > 1 {
-                mg -= sign * (islands - 1) * 6;
-                eg -= sign * (islands - 1) * 4;
-            }
-            let own_pawn_att2 = if color == Color::White { w_pawn_att } else { b_pawn_att };
-            let protect = popcount(
-                own_pawn_att2
-                    & (pos.pieces_bb(PieceType::Knight, color)
-                        | pos.pieces_bb(PieceType::Bishop, color)
-                        | pos.pieces_bb(PieceType::Rook, color)
-                        | pos.pieces_bb(PieceType::Queen, color)),
-            ) as i32;
-            mg += sign * protect * 5;
-            let mut bbs = pos.pieces_bb(PieceType::Bishop, color);
-            while bbs != 0 {
-                let sq = pop_lsb(&mut bbs);
-                let bc = (sq ^ (sq >> 3)) & 1;
-                let mut cnt = 0i32;
-                let mut pp = own_pawns;
-                while pp != 0 {
-                    let s = pop_lsb(&mut pp);
-                    if (s ^ (s >> 3)) & 1 == bc {
-                        cnt += 1;
-                    }
-                }
-                mg -= sign * cnt * 2;
-                eg -= sign * cnt;
-            }
-            // rule of the square: a passed pawn the enemy king cannot catch
-            let mut rp = own_pawns;
-            while rp != 0 {
-                let sq = pop_lsb(&mut rp);
-                if passed_mask(color, sq) & opp_pawns == 0 {
-                    let steps = if color == Color::White {
-                        7 - rank_of(sq) as i32
-                    } else {
-                        rank_of(sq) as i32
-                    };
-                    let oks = pos.king_sq[color.flip().index()];
-                    let fd = (file_of(oks) as i32 - file_of(sq) as i32).abs();
-                    let rd = (rank_of(oks) as i32 - rank_of(sq) as i32).abs();
-                    if fd.max(rd) > steps + 1 {
-                        eg += sign * 120;
-                    }
-                }
-            }
-            // rook vs minor: rook side slightly better when the opponent has a lone minor
-            // trapped pieces: knight/bishop with no free squares
-            let mut trk = pos.pieces_bb(PieceType::Knight, color);
-            while trk != 0 {
-                let sq = pop_lsb(&mut trk);
-                if knight_attacks(sq) & !own_occ == 0 {
-                    mg -= sign * 20;
-                    eg -= sign * 10;
-                }
-            }
-            let mut trb = pos.pieces_bb(PieceType::Bishop, color);
-            while trb != 0 {
-                let sq = pop_lsb(&mut trb);
-                if bishop_attacks(sq, occ) & !own_occ == 0 {
-                    mg -= sign * 15;
-                    eg -= sign * 8;
-                }
-            }
-            // virtual king mobility: own pieces blocking the king's escapes
-            let ksq2 = pos.king_sq[color.index()];
-            let blocked = popcount(king_attacks(ksq2) & own_occ) as i32;
-            mg -= sign * blocked * 3;
+        let t_minor = popcount(minor_att & opp_minors) as i32;
+        let t_rook = popcount(minor_att & opp_rooks) as i32;
+        let t_queen = popcount(minor_att & opp_queens) as i32;
+        mg += sign * (t_minor * 8 + t_rook * 14 + t_queen * 22);
+        eg += sign * (t_minor * 4 + t_rook * 8 + t_queen * 12);
 
-            // space: central pawns advanced into enemy half
-            let center = (FILE_A << 2) | (FILE_A << 3) | (FILE_A << 4) | (FILE_A << 5);
-            let span = if color == Color::White {
-                (RANK_1 << 24) | (RANK_1 << 32) | (RANK_1 << 40)
-            } else {
-                (RANK_1 << 16) | (RANK_1 << 24) | (RANK_1 << 32)
-            };
-            let space = popcount(own_pawns & center & span) as i32;
-            mg += sign * space * 4;
-            eg += sign * space * 2;
+        let r_rook = popcount(att[us][3] & opp_rooks) as i32;
+        let r_queen = popcount(att[us][3] & opp_queens) as i32;
+        mg += sign * (r_rook * 12 + r_queen * 20);
+        eg += sign * (r_rook * 6 + r_queen * 10);
 
-            // material imbalance: two minor pieces vs a rook
-            let own_minors = popcount(
-                pos.pieces_bb(PieceType::Knight, color) | pos.pieces_bb(PieceType::Bishop, color),
-            ) as i32;
-            let opp_minors = popcount(
-                pos.pieces_bb(PieceType::Knight, color.flip())
-                    | pos.pieces_bb(PieceType::Bishop, color.flip()),
-            ) as i32;
-            let own_rooks = popcount(pos.pieces_bb(PieceType::Rook, color)) as i32;
-            let opp_rooks = popcount(pos.pieces_bb(PieceType::Rook, color.flip())) as i32;
-            if own_minors == 2 && opp_rooks == 1 && own_rooks == 0 && opp_minors == 0 {
-                mg += sign * 20;
-                eg += sign * 12;
-            }
-            // rook behind a passed pawn
-            let mut rq = pos.pieces_bb(PieceType::Rook, color);
-            while rq != 0 {
-                let rsq = pop_lsb(&mut rq);
-                let rf = file_of(rsq);
-                let mut pp = own_pawns;
-                while pp != 0 {
-                    let psq = pop_lsb(&mut pp);
-                    if file_of(psq) == rf && passed_mask(color, psq) & opp_pawns == 0 {
-                        let behind = if color == Color::White { psq < rsq } else { psq > rsq };
-                        if behind {
-                            mg += sign * 15;
-                            eg += sign * 20;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        let q_queen = popcount(att[us][4] & opp_queens) as i32;
+        mg += sign * q_queen * 16;
+        eg += sign * q_queen * 8;
 
-        // Pawn structure is evaluated (cached) after the per-color loop.
+        // pawn attacks on pieces
+        let p_minor = popcount(pawn_att[us] & opp_minors) as i32;
+        let p_rook = popcount(pawn_att[us] & opp_rooks) as i32;
+        let p_queen = popcount(pawn_att[us] & opp_queens) as i32;
+        mg += sign * (p_minor * 18 + p_rook * 28 + p_queen * 40);
+        eg += sign * (p_minor * 10 + p_rook * 16 + p_queen * 24);
 
-        // King safety (midgame only)
-        let ksq = pos.king_sq[color.index()];
-        let kf = file_of(ksq);
-        // pawn shield
-        let dir: i16 = if color == Color::White { 8 } else { -8 };
-        for df in -1i16..=1 {
-            let f = kf as i16 + df;
-            if !(0..8).contains(&f) {
-                continue;
-            }
-            let f = f as u8;
-            let mut has_near = false;
-            for dr in 1..=3i16 {
-                let s = ksq as i16 + dir * dr + (f as i16 - kf as i16);
-                if !(0..64).contains(&s) {
-                    break;
-                }
-                if own_pawns & bit(s as u8) != 0 {
-                    has_near = true;
-                    match dr {
-                        1 => {
-                            mg += sign * 12;
-                        }
-                        2 => {
-                            mg += sign * 7;
-                        }
-                        _ => {
-                            mg += sign * 2;
-                        }
-                    }
-                    break;
-                }
-            }
-            if !has_near {
-                mg -= sign * 16;
-            }
-            // open/semi-open file near king
-            let file_mask = FILE_A << f;
-            if file_mask & own_pawns == 0 {
-                if file_mask & opp_pawns == 0 {
-                    mg -= sign * 16;
-                } else {
-                    mg -= sign * 8;
-                }
-            }
-        }
-        // King attack: piece-weighted, safe attackers only, lookup table (capped).
+        // hanging pieces: attacked and not defended by any enemy piece
+        let all_att = att[us][1] | att[us][2] | att[us][3] | att[us][4] | pawn_att[us];
+        let defended = att[them][1] | att[them][2] | att[them][3] | att[them][4] | pawn_att[them];
+        let h = all_att & !defended;
+        let h_minor = popcount(h & opp_minors) as i32;
+        let h_rook = popcount(h & opp_rooks) as i32;
+        let h_queen = popcount(h & opp_queens) as i32;
+        mg += sign * (h_minor * 8 + h_rook * 12 + h_queen * 16);
+        eg += sign * (h_minor * 5 + h_rook * 8 + h_queen * 10);
+
+        // king safety: attack units in the king ring, quadratic
+        let ksq = pos.king_sq[us];
         let ring = king_attacks(ksq) | bit(ksq);
-        let enemy_pawn_attacks = if color == Color::White { b_pawn_att } else { w_pawn_att };
-        let our_pawn_att = if color == Color::White { w_pawn_att } else { b_pawn_att };
-        let pawn_attackers = popcount(enemy_pawn_attacks & ring) as i32;
-        let mut units = pawn_attackers;
-        let mut attackers = pawn_attackers;
-        // KS5: weak squares in the king ring (not protected by our pawns).
-        {
-            let weak = popcount((ring & !bit(ksq)) & !our_pawn_att) as i32;
-            mg -= sign * weak * 3;
-        }
-        // KS4: enemy pieces attacking our king-shield pawns (ring pawns).
-        let shield_pawns = own_pawns & ring;
-        let mut shield_attackers = 0i32;
+        let mut units = popcount(pawn_att[them] & ring) as i32;
+        let mut attackers = if units > 0 { 1 } else { 0 };
         for pt in [
             PieceType::Knight,
             PieceType::Bishop,
             PieceType::Rook,
             PieceType::Queen,
         ] {
-            let mut bb = pos.pieces_bb(pt, color.flip());
-            while bb != 0 {
-                let sq = pop_lsb(&mut bb);
-                // skip pieces attacked by our pawns (unsafe attacker)
-                if our_pawn_att & bit(sq) != 0 {
-                    continue;
-                }
-                let att = match pt {
-                    PieceType::Knight => knight_attacks(sq),
-                    PieceType::Bishop => bishop_attacks(sq, occ),
-                    PieceType::Rook => rook_attacks(sq, occ),
-                    _ => queen_attacks(sq, occ),
-                };
-                if att & shield_pawns != 0 {
-                    shield_attackers += 1;
-                }
-                if att & ring != 0 {
-                    // KS3 attack-is-real validation: a check counts; otherwise the
-                    // attack must hit an undefended ring square, or one defended
-                    // only by the king while the attacker itself is defended.
-                    let mut valid = (att & bit(ksq)) != 0;
-                    if !valid {
-                        let attacker_def =
-                            pos.attackers_to(sq, occ) & pos.occ[color.flip().index()] != 0;
-                        let mut tt = att & ring;
-                        while tt != 0 {
-                            let s = pop_lsb(&mut tt);
-                            let def = pos.attackers_to(s, occ) & own_occ;
-                            if def == 0 {
-                                valid = true;
-                                break;
-                            }
-                            if def & !king_attacks(ksq) == 0 && attacker_def {
-                                valid = true;
-                                break;
-                            }
-                        }
-                    }
-                    if valid {
-                        units += KS_WEIGHT[pt.index()];
-                        attackers += 1;
-                    }
-                }
+            let hit = att[them][pt.index()] & ring;
+            if hit != 0 {
+                units += KS_WEIGHT[pt.index()] * popcount(hit) as i32;
+                attackers += 1;
             }
         }
         if attackers >= 2 {
-            let mut base = KS_TABLE[units.min(15) as usize];
-            // KS5: quadratic attacker scaling.
-            base += units * units / 4;
-            // KS5: an attack without a queen is much less dangerous.
-            if pos.pieces_bb(PieceType::Queen, color.flip()) == 0 {
-                base = base * 3 / 5;
-            }
-            // escape-square factor: fewer escapes -> more danger
-            let mut escapes = 0i32;
-            let mut nb = king_attacks(ksq) & !own_occ;
-            while nb != 0 {
-                let s = pop_lsb(&mut nb);
-                if !pos.is_attacked_occ(s, occ, color.flip()) {
-                    escapes += 1;
-                }
-            }
-            let scaled = base * (8 - escapes.min(8)) / 8;
-            mg -= sign * scaled;
+            let base = (units * units / 2 + units * 4).min(400);
+            mg -= sign * base;
         } else if attackers == 1 {
-            let pen = if pos.pieces_bb(PieceType::Queen, color.flip()) == 0 { 6 } else { 12 };
-            mg -= sign * pen;
+            mg -= sign * 10;
         }
-        if shield_attackers > 0 {
-            mg -= sign * (shield_attackers * 8).min(40);
-        }
+        // weak ring squares (not defended by own pawns)
+        let weak = popcount((ring & !bit(ksq)) & !pawn_att[us]) as i32;
+        mg -= sign * weak * 2;
 
-        // KS extras: pawn storm + king proximity to passed pawns (EG).
-        {
-            let kff = file_of(ksq) as i32;
-            let mut storm = 0i32;
-            let mut ep = opp_pawns;
-            while ep != 0 {
-                let s = pop_lsb(&mut ep);
-                let df = (file_of(s) as i32 - kff).abs();
-                if df <= 2 {
-                    let rel = if color == Color::White {
-                        7 - rank_of(s) as i32
-                    } else {
-                        rank_of(s) as i32
-                    };
-                    if rel <= 4 {
-                        storm += 1;
-                    }
-                }
+        // shield: own pawns directly in front of the king
+        let dir: i16 = if color == Color::White { 8 } else { -8 };
+        let mut shield = 0i32;
+        for df in -1i16..=1 {
+            let f = file_of(ksq) as i16 + df;
+            if !(0..8).contains(&f) {
+                continue;
             }
-            if storm > 0 {
-                mg -= sign * storm * 6;
-            }
-            let myk = ksq;
-            let oks = pos.king_sq[color.flip().index()];
-            let mut pp = own_pawns;
-            while pp != 0 {
-                let sq = pop_lsb(&mut pp);
-                if passed_mask(color, sq) & opp_pawns == 0 {
-                    let myd = (file_of(myk) as i32 - file_of(sq) as i32)
-                        .abs()
-                        .max((rank_of(myk) as i32 - rank_of(sq) as i32).abs());
-                    let okd = (file_of(oks) as i32 - file_of(sq) as i32)
-                        .abs()
-                        .max((rank_of(oks) as i32 - rank_of(sq) as i32).abs());
-                    eg += sign * ((7 - myd).max(0) * 4 - (7 - okd).max(0) * 5);
-                }
+            let s = ksq as i16 + dir + (f - file_of(ksq) as i16);
+            if (0..64).contains(&s) && own_pawns & bit(s as u8) != 0 {
+                shield += 1;
             }
         }
-    }
+        mg += sign * shield * 5;
 
-    // Threat eval v2: each attacked enemy piece counts once; the bonus depends
-    // on the victim type and whether it is defended at all.
-    {
-        let pawn_att = [w_pawn_att, b_pawn_att];
-        for color in [Color::White, Color::Black] {
-            let sign = if color == Color::White { 1 } else { -1 };
-            let us = color.index();
-            let them = color.flip().index();
-            let opp_minors = pos.pieces_bb(PieceType::Knight, color.flip())
-                | pos.pieces_bb(PieceType::Bishop, color.flip());
-            let opp_rooks = pos.pieces_bb(PieceType::Rook, color.flip());
-            let opp_queens = pos.pieces_bb(PieceType::Queen, color.flip());
-            let defended = attack_maps[them] | pawn_att[them];
-            let att = attack_maps[us] | pawn_att[us];
-
-            let t_minor = popcount(att & opp_minors) as i32;
-            let t_rook = popcount(att & opp_rooks) as i32;
-            let t_queen = popcount(att & opp_queens) as i32;
-            mg += sign * (t_minor * 5 + t_rook * 10 + t_queen * 16);
-            eg += sign * (t_minor * 3 + t_rook * 6 + t_queen * 10);
-
-            let h = att & !defended;
-            let h_minor = popcount(h & opp_minors) as i32;
-            let h_rook = popcount(h & opp_rooks) as i32;
-            let h_queen = popcount(h & opp_queens) as i32;
-            mg += sign * (h_minor * 8 + h_rook * 12 + h_queen * 16);
-            eg += sign * (h_minor * 5 + h_rook * 8 + h_queen * 10);
+        // pawn structure: isolated, doubled, passed
+        let mut fcnt = [0i32; 8];
+        let mut p1 = own_pawns;
+        while p1 != 0 {
+            let sq = pop_lsb(&mut p1);
+            fcnt[file_of(sq) as usize] += 1;
         }
-    }
+        let mut p2 = own_pawns;
+        while p2 != 0 {
+            let sq = pop_lsb(&mut p2);
+            let f = file_of(sq) as usize;
+            let left = if f == 0 { 0 } else { fcnt[f - 1] };
+            let right = if f == 7 { 0 } else { fcnt[f + 1] };
+            if fcnt[f] == 1 && left == 0 && right == 0 {
+                mg -= sign * 17;
+                eg -= sign * 12;
+            }
+            if passed_mask(color, sq) & opp_pawns == 0 {
+                let rel = if color == Color::White {
+                    rank_of(sq) as usize
+                } else {
+                    (7 - rank_of(sq)) as usize
+                };
+                mg += sign * PASSED_MG[rel];
+                eg += sign * PASSED_EG[rel];
+            }
+        }
+        for f in 0..8 {
+            if fcnt[f] > 1 {
+                mg -= sign * (fcnt[f] - 1) * 14;
+                eg -= sign * (fcnt[f] - 1) * 22;
+            }
+        }
 
-    // Pawn structure (cached by pawn hash)
-    let (pmg, peg) = if USE_PAWN_HASH {
-        pawn_eval_cached(pos)
-    } else {
-        pawn_eval(pos)
-    };
-    mg += pmg;
-    eg += peg;
-
-    // Blocked passed pawns: halve the passed bonus (kept outside the pawn cache).
-    for color in [Color::White, Color::Black] {
-        let sign = if color == Color::White { 1 } else { -1 };
-        let own = pos.pieces_bb(PieceType::Pawn, color);
-        let opp = pos.pieces_bb(PieceType::Pawn, color.flip());
-        let mut pp = own;
-        while pp != 0 {
-            let sq = pop_lsb(&mut pp);
-            if passed_mask(color, sq) & opp == 0 {
-                let front = if color == Color::White { sq + 8 } else { sq - 8 };
-                if (front as usize) < 64 && occ & bit(front) != 0 {
-                    let rel_rank = if color == Color::White {
-                        rank_of(sq) as usize
-                    } else {
-                        (7 - rank_of(sq)) as usize
-                    };
-                    mg -= sign * (PASSED_MG[rel_rank] / 2);
-                    eg -= sign * (PASSED_EG[rel_rank] / 2);
+        // outposts: knight/bishop on a pawn-protected square, no enemy pawn attack
+        for pt in [PieceType::Knight, PieceType::Bishop] {
+            let mut ob = pos.pieces_bb(pt, color);
+            while ob != 0 {
+                let sq = pop_lsb(&mut ob);
+                if pawn_att[us] & bit(sq) != 0 && opp_pawn_att & bit(sq) == 0 {
+                    mg += sign * 24;
+                    eg += sign * 12;
                 }
             }
         }
@@ -853,37 +447,8 @@ pub fn evaluate_hand(pos: &Position) -> i32 {
     phase = phase.min(PHASE_MAX);
     let mut score = (mg * phase + eg * (PHASE_MAX - phase)) / PHASE_MAX;
 
-    // Tempo (phase-scaled: smaller in endgames)
     let tempo = 14 * phase / PHASE_MAX;
     score += if pos.stm == Color::White { tempo } else { -tempo };
-
-    // Drawish scaling: opposite-colored single bishops
-    let wb = pos.pieces_bb(PieceType::Bishop, Color::White);
-    let bb = pos.pieces_bb(PieceType::Bishop, Color::Black);
-    let majors = pos.bb[PieceType::Rook.index()] | pos.bb[PieceType::Queen.index()];
-    let knights = pos.bb[PieceType::Knight.index()];
-    if popcount(wb) == 1 && popcount(bb) == 1 && majors == 0 {
-        let w_sq_color = (lsb(wb) ^ (lsb(wb) >> 3)) & 1;
-        let b_sq_color = (lsb(bb) ^ (lsb(bb) >> 3)) & 1;
-        if w_sq_color != b_sq_color {
-            // opposite colored bishops
-            score = score * if knights == 0 { 1 } else { 3 } / 4;
-        }
-    }
-
-    // endgame scaling: few pawns remaining -> nudge slightly toward draw
-    let total_pawns = popcount(pos.pieces_bb(PieceType::Pawn, Color::White)) as i32
-        + popcount(pos.pieces_bb(PieceType::Pawn, Color::Black)) as i32;
-    if total_pawns == 0 && score.abs() < 300 {
-        score = score * 3 / 4;
-    } else if total_pawns == 1 && score.abs() < 200 {
-        score = score * 7 / 8;
-    }
-
-    // 50-move rule scaling: near the draw limit, scale down the score
-    if pos.halfmove >= 80 && score.abs() < 500 {
-        score = score * (100 - pos.halfmove as i32) / 20;
-    }
 
     if pos.stm == Color::Black {
         -score
@@ -892,187 +457,6 @@ pub fn evaluate_hand(pos: &Position) -> i32 {
     }
 }
 
-pub fn eval_breakdown(pos: &Position) -> Vec<(&'static str, i32, i32)> {
-    let occ = pos.occupied();
-    let white_pawns = pos.pieces_bb(PieceType::Pawn, Color::White);
-    let black_pawns = pos.pieces_bb(PieceType::Pawn, Color::Black);
-    let w_pawn_att = pawn_attack_map(Color::White, white_pawns);
-    let b_pawn_att = pawn_attack_map(Color::Black, black_pawns);
-
-    let (mut mat_mg, mut mat_eg) = (0i32, 0i32);
-    let (mut mob_mg, mut mob_eg) = (0i32, 0i32);
-    let (mut bp_mg, mut bp_eg) = (0i32, 0i32);
-    let (mut rk_mg, mut rk_eg) = (0i32, 0i32);
-    let (mut op_mg, mut op_eg) = (0i32, 0i32);
-    let (mut ks_mg, mut ks_eg) = (0i32, 0i32);
-    let mut phase = 0i32;
-
-    for color in [Color::White, Color::Black] {
-        let sign = if color == Color::White { 1 } else { -1 };
-        let own_occ = pos.occ[color.index()];
-        let own_pawns = if color == Color::White { white_pawns } else { black_pawns };
-        let opp_pawns = if color == Color::White { black_pawns } else { white_pawns };
-        let opp_pawn_att = if color == Color::White { b_pawn_att } else { w_pawn_att };
-
-        for pt in [PieceType::Pawn, PieceType::Knight, PieceType::Bishop, PieceType::Rook, PieceType::Queen, PieceType::King] {
-            let mut bb = pos.pieces_bb(pt, color);
-            while bb != 0 {
-                let sq = pop_lsb(&mut bb);
-                let idx = pst_idx(color, sq);
-                phase += PHASE_INC[pt.index()];
-                mat_mg += sign * (MG_VALUE[pt.index()] + MG_PST[pt.index()][idx]);
-                mat_eg += sign * (EG_VALUE[pt.index()] + EG_PST[pt.index()][idx]);
-                let mobility = match pt {
-                    PieceType::Knight => popcount(knight_attacks(sq) & !own_occ & !opp_pawn_att) as i32,
-                    PieceType::Bishop => popcount(bishop_attacks(sq, occ) & !own_occ & !opp_pawn_att) as i32,
-                    PieceType::Rook => popcount(rook_attacks(sq, occ) & !own_occ & !opp_pawn_att) as i32,
-                    PieceType::Queen => popcount(queen_attacks(sq, occ) & !own_occ & !opp_pawn_att) as i32,
-                    _ => 0,
-                };
-                mob_mg += sign * mobility * MOB_MG[pt.index()];
-                mob_eg += sign * mobility * MOB_EG[pt.index()];
-            }
-        }
-        if popcount(pos.pieces_bb(PieceType::Bishop, color)) >= 2 {
-            bp_mg += sign * 26; bp_eg += sign * 44;
-        }
-        let mut rooks = pos.pieces_bb(PieceType::Rook, color);
-        while rooks != 0 {
-            let sq = pop_lsb(&mut rooks);
-            let f = file_of(sq);
-            let file_mask = FILE_A << f;
-            if file_mask & own_pawns == 0 {
-                if file_mask & opp_pawns == 0 { rk_mg += sign * 25; rk_eg += sign * 12; }
-                else { rk_mg += sign * 11; rk_eg += sign * 7; }
-            }
-            let seventh = if color == Color::White { 6 } else { 1 };
-            if rank_of(sq) == seventh { rk_mg += sign * 16; rk_eg += sign * 26; }
-        }
-        let mut knights = pos.pieces_bb(PieceType::Knight, color);
-        while knights != 0 {
-            let sq = pop_lsb(&mut knights);
-            let r = rank_of(sq);
-            let good_rank = if color == Color::White { (3..=5).contains(&r) } else { (2..=4).contains(&r) };
-            if good_rank && pawn_attacks(color.flip(), sq) & own_pawns != 0 && passed_mask(color, sq) & opp_pawns == 0 {
-                op_mg += sign * 26; op_eg += sign * 14;
-            }
-        }
-        let ksq = pos.king_sq[color.index()];
-        let kf = file_of(ksq);
-        let dir: i16 = if color == Color::White { 8 } else { -8 };
-        for df in -1i16..=1 {
-            let f = kf as i16 + df;
-            if !(0..8).contains(&f) { continue; }
-            let f = f as u8;
-            let mut has_near = false;
-            for dr in 1..=3i16 {
-                let s = ksq as i16 + dir * dr + (f as i16 - kf as i16);
-                if !(0..64).contains(&s) { break; }
-                if own_pawns & bit(s as u8) != 0 {
-                    has_near = true;
-                    match dr { 1 => ks_mg += sign * 12, 2 => ks_mg += sign * 7, _ => ks_mg += sign * 2 }
-                    break;
-                }
-            }
-            if !has_near { ks_mg -= sign * 16; }
-            let file_mask = FILE_A << f;
-            if file_mask & own_pawns == 0 {
-                if file_mask & opp_pawns == 0 { ks_mg -= sign * 16; } else { ks_mg -= sign * 8; }
-            }
-        }
-        let ring = king_attacks(ksq) | bit(ksq);
-        let enemy_pawn_attacks = if color == Color::White { b_pawn_att } else { w_pawn_att };
-        let our_pawn_att = if color == Color::White { w_pawn_att } else { b_pawn_att };
-        let pawn_attackers = popcount(enemy_pawn_attacks & ring) as i32;
-        let mut units = pawn_attackers;
-        let mut attackers = pawn_attackers;
-        for pt in [PieceType::Knight, PieceType::Bishop, PieceType::Rook, PieceType::Queen] {
-            let mut bb = pos.pieces_bb(pt, color.flip());
-            while bb != 0 {
-                let sq = pop_lsb(&mut bb);
-                if our_pawn_att & bit(sq) != 0 { continue; }
-                let att = match pt {
-                    PieceType::Knight => knight_attacks(sq),
-                    PieceType::Bishop => bishop_attacks(sq, occ),
-                    PieceType::Rook => rook_attacks(sq, occ),
-                    _ => queen_attacks(sq, occ),
-                };
-                if att & ring != 0 {
-                    let mut valid = (att & bit(ksq)) != 0;
-                    if !valid {
-                        let mut tt = att & ring;
-                        while tt != 0 {
-                            let s = pop_lsb(&mut tt);
-                            let def = pos.attackers_to(s, occ) & own_occ;
-                            if def == 0 {
-                                valid = true;
-                                break;
-                            }
-                            if def & !king_attacks(ksq) == 0
-                                && pos.attackers_to(sq, occ) & pos.occ[color.flip().index()] != 0
-                            {
-                                valid = true;
-                                break;
-                            }
-                        }
-                    }
-                    if valid {
-                        units += KS_WEIGHT[pt.index()];
-                        attackers += 1;
-                    }
-                }
-            }
-        }
-        if attackers >= 2 {
-            let base = KS_TABLE[units.min(15) as usize];
-            let mut escapes = 0i32;
-            let mut nb = king_attacks(ksq) & !own_occ;
-            while nb != 0 {
-                let s = pop_lsb(&mut nb);
-                if !pos.is_attacked_occ(s, occ, color.flip()) {
-                    escapes += 1;
-                }
-            }
-            ks_mg -= sign * (base * (8 - escapes.min(8)) / 8);
-        } else if attackers == 1 {
-            ks_mg -= sign * 12;
-        }
-    }
-
-    let (pmg, peg) = if USE_PAWN_HASH { pawn_eval_cached(pos) } else { pawn_eval(pos) };
-    let mut blk_mg = 0i32;
-    let mut blk_eg = 0i32;
-    for color in [Color::White, Color::Black] {
-        let sign = if color == Color::White { 1 } else { -1 };
-        let own = pos.pieces_bb(PieceType::Pawn, color);
-        let opp = pos.pieces_bb(PieceType::Pawn, color.flip());
-        let mut pp = own;
-        while pp != 0 {
-            let sq = pop_lsb(&mut pp);
-            if passed_mask(color, sq) & opp == 0 {
-                let front = if color == Color::White { sq + 8 } else { sq - 8 };
-                if (front as usize) < 64 && occ & bit(front) != 0 {
-                    let rel_rank = if color == Color::White { rank_of(sq) as usize } else { (7 - rank_of(sq)) as usize };
-                    blk_mg -= sign * (PASSED_MG[rel_rank] / 2);
-                    blk_eg -= sign * (PASSED_EG[rel_rank] / 2);
-                }
-            }
-        }
-    }
-
-    phase = phase.min(PHASE_MAX);
-    let tp = |m: i32, e: i32| (m * phase + e * (PHASE_MAX - phase)) / PHASE_MAX;
-
-    vec![
-        ("material+pst", mat_mg, mat_eg),
-        ("mobility", mob_mg, mob_eg),
-        ("bishop_pair", bp_mg, bp_eg),
-        ("rooks", rk_mg, rk_eg),
-        ("outposts", op_mg, op_eg),
-        ("king_safety", ks_mg, ks_eg),
-        ("pawns", pmg, peg),
-        ("blocked_passed", blk_mg, blk_eg),
-        ("TAPERED_TOTAL", tp(mat_mg + mob_mg + bp_mg + rk_mg + op_mg + ks_mg + pmg + blk_mg, mat_eg + mob_eg + bp_eg + rk_eg + op_eg + ks_eg + peg + blk_eg), 0),
-        ("phase", phase, 0),
-    ]
+pub fn eval_breakdown(_pos: &Position) -> Vec<(&'static str, i32, i32)> {
+    Vec::new()
 }
