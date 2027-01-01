@@ -3,6 +3,7 @@
 use crate::bitboard::*;
 use crate::position::Position;
 use crate::types::*;
+use std::cell::RefCell;
 
 const MG_VALUE: [i32; 6] = [82, 337, 365, 477, 1025, 0];
 const EG_VALUE: [i32; 6] = [94, 281, 297, 512, 936, 0];
@@ -205,8 +206,28 @@ pub fn insufficient_material(pos: &Position) -> bool {
     false
 }
 
+thread_local! {
+    static EVAL_CACHE: RefCell<Vec<(u64, i32)>> = RefCell::new(vec![(0u64, 0i32); 1 << 16]);
+}
+
 pub fn evaluate(pos: &Position) -> i32 {
-    evaluate_hand(pos)
+    // 50-move scaling depends on halfmove, which is not part of pos.hash:
+    // bypass the cache when the scaling is active.
+    if pos.halfmove >= 80 {
+        return evaluate_hand(pos);
+    }
+    let h = pos.hash;
+    EVAL_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let idx = (h as usize) & ((1 << 16) - 1);
+        let e = c[idx];
+        if e.0 == h && h != 0 {
+            return e.1;
+        }
+        let v = evaluate_hand(pos);
+        c[idx] = (h, v);
+        v
+    })
 }
 
 pub fn evaluate_hand(pos: &Position) -> i32 {
